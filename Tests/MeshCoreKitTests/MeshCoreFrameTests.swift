@@ -53,12 +53,47 @@ import Testing
         let f = try MeshCoreFrame.decode(Data([0x02,0x03,0x00,0x00,0x00]))
         #expect(f == .contactStart(count: 3))
     }
-    @Test func decodesSelfInfoKeyAndName() throws {
-        var bytes: [UInt8] = [0x05]
-        bytes += (0..<32).map { UInt8($0) }
-        bytes += Array("MockCore".utf8)
-        let f = try MeshCoreFrame.decode(Data(bytes))
-        #expect(f == .selfInfo(publicKey: Data((0..<32).map { UInt8($0) }), name: "MockCore"))
+    /// MyMesh.cpp:1085-1116, companion-v1.18.0. Coordinates are non-zero so a wrong offset shows.
+    static let firmwareSelfInfo: Data = {
+        var b: [UInt8] = [0x05, 0x01, 22, 22]           // code, ADV_TYPE_CHAT, tx, max_tx
+        b += (0..<32).map { UInt8(0x40 + $0) }          // pub_key at 4
+        b += [0xC0, 0xE1, 0x4F, 0x02]                   // lat at 36
+        b += [0x80, 0x1A, 0xB8, 0xF8]                   // lon at 40
+        b += [1, 0, 0, 0]                               // multi_acks, loc_policy, telemetry, manual_add
+        b += [0x38, 0xF6, 0x0D, 0x00]                   // freq_khz 915000 at 48
+        b += [0x90, 0xD0, 0x03, 0x00]                   // bw_hz 250000 at 52
+        b += [10, 5]                                    // sf at 56, cr at 57
+        b += Array("Ell's T-Deck".utf8)                 // name from 58, no terminator
+        return Data(b)
+    }()
+
+    @Test func selfInfoReadsTheKeyAtByteFourAndTheNameAtByteFiftyEight() throws {
+        guard case .selfInfo(let key, let name, _, _, _, _) = try MeshCoreFrame.decode(Self.firmwareSelfInfo)
+        else { Issue.record("not selfInfo"); return }
+        #expect(key == Data((0..<32).map { UInt8(0x40 + $0) }))
+        #expect(name == "Ell's T-Deck")
+    }
+
+    @Test func selfInfoReadsTheLoRaParameters() throws {
+        guard case .selfInfo(_, _, let freq, let bw, let sf, let cr) = try MeshCoreFrame.decode(Self.firmwareSelfInfo)
+        else { Issue.record("not selfInfo"); return }
+        #expect(freq == 915_000)
+        #expect(bw == 250_000)
+        #expect(sf == 10)
+        #expect(cr == 5)
+    }
+
+    @Test func selfInfoOfFiftyEightBytesHasAnEmptyName() throws {
+        guard case .selfInfo(let key, let name, _, _, _, _) = try MeshCoreFrame.decode(Self.firmwareSelfInfo.prefix(58))
+        else { Issue.record("not selfInfo"); return }
+        #expect(key == Data((0..<32).map { UInt8(0x40 + $0) }))
+        #expect(name == "")
+    }
+
+    @Test func selfInfoOfFiftySevenBytesThrows() {
+        #expect(throws: MeshCoreFrameError.decodeFailed) {
+            _ = try MeshCoreFrame.decode(Self.firmwareSelfInfo.prefix(57))
+        }
     }
     @Test func decodesMsgSentAckAndTimeout() throws {
         // route_flag 0, expected_ack DE AD BE EF (LE), timeout 5000 (0x1388) LE

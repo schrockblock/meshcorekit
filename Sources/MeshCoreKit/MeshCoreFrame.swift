@@ -61,7 +61,7 @@ public enum MeshCoreFrame: Equatable, Sendable {
     case contactStart(count: UInt32)
     case contact(MeshCoreContact)
     case contactEnd
-    case selfInfo(publicKey: Data, name: String)
+    case selfInfo(publicKey: Data, name: String, frequencyKHz: UInt32, bandwidthHz: UInt32, spreadingFactor: UInt8, codingRate: UInt8)
     case msgSent(routeFlag: UInt8, expectedAck: UInt32, suggestedTimeoutMs: UInt32)
     case noMoreMsgs
     case battery(millivolts: UInt16)
@@ -90,10 +90,16 @@ public enum MeshCoreFrame: Equatable, Sendable {
             guard b.count >= 5 else { throw MeshCoreFrameError.decodeFailed }
             return .contactStart(count: le32(b, 1))
         case 0x05:
-            guard b.count >= 33 else { throw MeshCoreFrameError.decodeFailed }
-            let key = Data(b[1..<33])
-            let name = decodeString(Array(b[33...]))
-            return .selfInfo(publicKey: key, name: name)
+            // MyMesh.cpp:1085-1116: code adv_type tx max_tx | key(32) at 4 | lat lon at 36, 40 |
+            // multi_acks loc_policy telemetry manual_add | freq_khz at 48 | bw_hz at 52 | sf 56 | cr 57 | name.
+            guard b.count >= 58 else { throw MeshCoreFrameError.decodeFailed }
+            return .selfInfo(
+                publicKey: Data(b[4..<36]),
+                name: decodeString(Array(b[58...])),
+                frequencyKHz: le32(b, 48),
+                bandwidthHz: le32(b, 52),
+                spreadingFactor: b[56],
+                codingRate: b[57])
         case 0x06:
             guard b.count >= 10 else { throw MeshCoreFrameError.decodeFailed }
             return .msgSent(routeFlag: b[1], expectedAck: le32(b, 2), suggestedTimeoutMs: le32(b, 6))
