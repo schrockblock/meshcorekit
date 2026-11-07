@@ -24,11 +24,39 @@ import Testing
     @Test func sendDirectTextEncodesFullFrame() {
         let key = Data((0..<32).map { UInt8($0) })
         let d = MeshCoreCommand.sendDirectText(destKey: key, timestamp: 0x11223344, text: "hi")
-        var expected: [UInt8] = [0x02,0x00,0x00,0x44,0x33,0x22,0x11]
-        expected += (0..<32).map { UInt8($0) }
-        expected += [0x68,0x69]
+        let expected: [UInt8] = [0x02,0x00,0x00,0x44,0x33,0x22,0x11, 0x00,0x01,0x02,0x03,0x04,0x05, 0x68,0x69]
         #expect([UInt8](d) == expected)
-        #expect(d.count == 41)
+        #expect(d.count == 15)
+    }
+    @Test func sendChannelDataEncodesAFloodFrame() {
+        let d = MeshCoreCommand.sendChannelData(channelIndex: 2, dataType: 0x1234, payload: Data([0xAA, 0xBB]))
+        #expect([UInt8](d) == [0x3E, 0x02, 0xFF, 0x34, 0x12, 0xAA, 0xBB])
+    }
+    @Test func setChannelEncodesFiftyBytes() {
+        let secret = Data((0..<16).map { UInt8(0xA0 + $0) })
+        let d = MeshCoreCommand.setChannel(index: 3, name: "Public", secret: secret)
+        let b = [UInt8](d)
+        #expect(b.count == 50)
+        guard b.count == 50 else { return }
+        #expect(b[0] == 0x20)
+        #expect(b[1] == 3)
+        #expect(Array(b[2..<8]) == Array("Public".utf8))
+        #expect(Array(b[8..<34]) == [UInt8](repeating: 0, count: 26))
+        #expect(Data(b[34..<50]) == secret)
+    }
+    @Test func setChannelKeepsLongNamesToThirtyOneBytesOnACharacterBoundary() {
+        let name = String(repeating: "a", count: 30) + "é"
+        #expect(name.utf8.count == 32)
+        let d = MeshCoreCommand.setChannel(index: 0, name: name, secret: Data(repeating: 0x11, count: 16))
+        let b = [UInt8](d)
+        #expect(b.count == 50)
+        guard b.count == 50 else { return }
+        #expect(Array(b[2..<32]) == [UInt8](repeating: 0x61, count: 30))
+        #expect(b[32] == 0)
+        #expect(b[33] == 0)
+        let nameField = b[2..<33].prefix(while: { $0 != 0 })
+        #expect(String(bytes: nameField, encoding: .utf8) == String(repeating: "a", count: 30))
+        #expect(Data(b[34..<50]) == Data(repeating: 0x11, count: 16))
     }
     @Test func sendChannelTextEncodesFrame() {
         let d = MeshCoreCommand.sendChannelText(channelIndex: 0, timestamp: 0x11223344, text: "gm")
@@ -43,11 +71,41 @@ import Testing
 
     @Test func decodesSingleByteFrames() throws {
         #expect(try MeshCoreFrame.decode(Data([0x00])) == .ok)
-        #expect(try MeshCoreFrame.decode(Data([0x01])) == .error)
+        #expect(try MeshCoreFrame.decode(Data([0x01])) == .error(code: nil))
         #expect(try MeshCoreFrame.decode(Data([0x04])) == .contactEnd)
         #expect(try MeshCoreFrame.decode(Data([0x0A])) == .noMoreMsgs)
         #expect(try MeshCoreFrame.decode(Data([0x83])) == .msgWaiting)
         #expect(try MeshCoreFrame.decode(Data([0x8F])) == .contactDeleted)
+    }
+    @Test func decodesErrorCode() throws {
+        #expect(try MeshCoreFrame.decode(Data([0x01, 0x03])) == .error(code: 3))
+    }
+    @Test func decodesChannelDataRecv() throws {
+        let f = try MeshCoreFrame.decode(Data([0x1B,0xF0,0x00,0x00,0x03,0xFF,0xFF,0xFF,0x02,0xAB,0xCD]))
+        #expect(f == .channelDataRecv(channelIndex: 3, dataType: 0xFFFF, payload: Data([0xAB, 0xCD])))
+    }
+    @Test func channelDataRecvWithZeroLengthHasAnEmptyPayload() throws {
+        let f = try MeshCoreFrame.decode(Data([0x1B,0xF0,0x00,0x00,0x03,0xFF,0x34,0x12,0x00]))
+        #expect(f == .channelDataRecv(channelIndex: 3, dataType: 0x1234, payload: Data()))
+    }
+    @Test func channelDataRecvShorterThanItsHeaderThrows() {
+        #expect(throws: MeshCoreFrameError.decodeFailed) {
+            _ = try MeshCoreFrame.decode(Data([0x1B,0xF0,0x00,0x00,0x03,0xFF,0xFF,0xFF]))
+        }
+    }
+    @Test func channelDataRecvLengthBeyondTheFrameThrows() {
+        #expect(throws: MeshCoreFrameError.decodeFailed) {
+            _ = try MeshCoreFrame.decode(Data([0x1B,0xF0,0x00,0x00,0x03,0xFF,0xFF,0xFF,0x05,0xAB]))
+        }
+    }
+    @Test func decodesRawData() throws {
+        let f = try MeshCoreFrame.decode(Data([0x84,0xF0,0xC4,0xFF,0x01,0x02]))
+        #expect(f == .rawData(payload: Data([0x01, 0x02])))
+    }
+    @Test func rawDataShorterThanItsHeaderThrows() {
+        #expect(throws: MeshCoreFrameError.decodeFailed) {
+            _ = try MeshCoreFrame.decode(Data([0x84,0xF0,0xC4]))
+        }
     }
     @Test func decodesContactStartCount() throws {
         let f = try MeshCoreFrame.decode(Data([0x02,0x03,0x00,0x00,0x00]))

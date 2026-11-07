@@ -26,10 +26,32 @@ public enum MeshCoreCommand {
     public static func getContacts() -> Data { Data([0x04]) }
     /// 0x1F + 1-byte index.
     public static func getChannel(index: UInt8) -> Data { Data([0x1F, index]) }
-    /// 0x02, txt_type 0x00, attempt 0, 4-byte LE ts, 32-byte dest key, text.
+    /// 0x02, txt_type 0x00, attempt 0, 4-byte LE ts, 6-byte dest key prefix, text.
+    /// Firmware reads only the first 6 key bytes, then the text.
     public static func sendDirectText(destKey: Data, timestamp: UInt32, text: String) -> Data {
         var d = Data([0x02, 0x00, 0x00]); d.appendLE(timestamp)
-        d.append(destKey); d.append(Data(text.utf8)); return d
+        d.append(destKey.prefix(6)); d.append(Data(text.utf8)); return d
+    }
+    /// 0x3E, channel index, 0xFF (flood path), 2-byte LE data type, payload.
+    public static func sendChannelData(channelIndex: UInt8, dataType: UInt16, payload: Data) -> Data {
+        var d = Data([0x3E, channelIndex, 0xFF])
+        d.append(UInt8(dataType & 0xFF)); d.append(UInt8(dataType >> 8))
+        d.append(payload); return d
+    }
+    /// 0x20, index, 32-byte null-padded name (at most 31 bytes, cut on a
+    /// character boundary so a terminator remains), 16-byte secret.
+    public static func setChannel(index: UInt8, name: String, secret: Data) -> Data {
+        var nameBytes = Data()
+        for ch in name {
+            let next = Data(String(ch).utf8)
+            if nameBytes.count + next.count > 31 { break }
+            nameBytes.append(next)
+        }
+        var d = Data([0x20, index])
+        d.append(nameBytes)
+        d.append(Data(repeating: 0, count: 32 - nameBytes.count))
+        d.append(secret)
+        return d
     }
     /// 0x03, reserved 0x00, 1-byte channel index, 4-byte LE ts, text.
     public static func sendChannelText(channelIndex: UInt8, timestamp: UInt32, text: String) -> Data {
@@ -57,7 +79,7 @@ public struct MeshCoreContact: Equatable, Sendable {
 
 public enum MeshCoreFrame: Equatable, Sendable {
     case ok
-    case error
+    case error(code: UInt8?)
     case contactStart(count: UInt32)
     case contact(MeshCoreContact)
     case contactEnd
@@ -74,6 +96,8 @@ public enum MeshCoreFrame: Equatable, Sendable {
     case msgWaiting
     case newAdvert(MeshCoreContact)
     case contactDeleted
+    case channelDataRecv(channelIndex: UInt8, dataType: UInt16, payload: Data)
+    case rawData(payload: Data)
     case unknown(code: UInt8)
 
     public static func decode(_ data: Data) throws -> MeshCoreFrame {
@@ -81,7 +105,7 @@ public enum MeshCoreFrame: Equatable, Sendable {
         let b = [UInt8](data)  // 0-based indexing; b[0] == code
         switch code {
         case 0x00: return .ok
-        case 0x01: return .error
+        case 0x01: return .error(code: b.count >= 2 ? b[1] : nil)
         case 0x04: return .contactEnd
         case 0x0A: return .noMoreMsgs
         case 0x83: return .msgWaiting
@@ -144,6 +168,16 @@ public enum MeshCoreFrame: Equatable, Sendable {
         case 0x82:
             guard b.count >= 5 else { throw MeshCoreFrameError.decodeFailed }
             return .sendConfirmed(ack: le32(b, 1))
+        case 0x1B:
+            // MyMesh.cpp:610-626: code snr 2 reserved | chan at 4 | path at 5 | type LE at 6 | len at 8 | payload from 9.
+            guard b.count >= 9 else { throw MeshCoreFrameError.decodeFailed }
+            let len = Int(b[8])
+            guard b.count >= 9 + len else { throw MeshCoreFrameError.decodeFailed }
+            return .channelDataRecv(channelIndex: b[4], dataType: le16(b, 6), payload: Data(b[9..<(9 + len)]))
+        case 0x84:
+            // MyMesh.cpp:838-842: code snr rssi | path | payload from 4.
+            guard b.count >= 4 else { throw MeshCoreFrameError.decodeFailed }
+            return .rawData(payload: Data(b[4...]))
         default:
             return .unknown(code: code)
         }
