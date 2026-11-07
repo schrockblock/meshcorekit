@@ -1,0 +1,188 @@
+[
+  {
+    "event": "SELF_INFO",
+    "fields": {
+      "adv_lat": 0.0,
+      "adv_loc_policy": 0,
+      "adv_lon": 0.0,
+      "adv_type": 1,
+      "manual_add_contacts": false,
+      "max_tx_power": 20,
+      "multi_acks": 0,
+      "name": "MockCore",
+      "public_key": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+      "radio_bw": 250.0,
+      "radio_cr": 5,
+      "radio_freq": 915.0,
+      "radio_sf": 10,
+      "telemetry_mode_base": 0,
+      "telemetry_mode_env": 0,
+      "telemetry_mode_loc": 0,
+      "tx_power": 20
+    },
+    "hex": "05011414a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a000000000000000000000000038f60d0090d003000a054d6f636b436f7265",
+    "name": "selfInfo"
+  },
+  {
+    "event": "DEVICE_INFO",
+    "fields": {
+      "ble_pin": 0,
+      "fw ver": 13,
+      "fw_build": "mockbuild",
+      "max_channels": 8,
+      "max_contacts": 100,
+      "model": "MockModel",
+      "path_hash_mode": 0,
+      "repeat": false,
+      "ver": "1.16.0"
+    },
+    "hex": "0d0d3208000000006d6f636b6275696c640000004d6f636b4d6f64656c00000000000000000000000000000000000000000000000000000000000000312e31362e3000000000000000000000000000000000",
+    "name": "deviceInfo"
+  },
+  {
+    "event": "NEXT_CONTACT",
+    "fields": {
+      "adv_lat": 0.0,
+      "adv_lon": 0.0,
+      "adv_name": "Alice",
+      "flags": 0,
+      "last_advert": 1699999940,
+      "lastmod": 1699999940,
+      "out_path": "",
+      "out_path_hash_mode": -1,
+      "out_path_len": -1,
+      "public_key": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+      "type": 1
+    },
+    "hex": "03b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00100ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000416c696365000000000000000000000000000000000000000000000000000000c4f053650000000000000000c4f05365",
+    "name": "contact"
+  },
+  {
+    "event": "NEW_CONTACT",
+    "fields": {
+      "adv_lat": 0.0,
+      "adv_lon": 0.0,
+      "adv_name": "Rep1",
+      "flags": 0,
+      "last_advert": 1699999820,
+      "lastmod": 1699999820,
+      "out_path": "",
+      "out_path_hash_mode": -1,
+      "out_path_len": -1,
+      "public_key": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+      "type": 2
+    },
+    "hex": "8ad0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d00200ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000052657031000000000000000000000000000000000000000000000000000000004cf0536500000000000000004cf05365",
+    "name": "newAdvert"
+  },
+  {
+    "event": "CHANNEL_INFO",
+    "fields": {
+      "channel_hash": "11",
+      "channel_idx": 0,
+      "channel_name": "Public",
+      "channel_secret": "8b3387e9c5cdea6ac9e5edbaa115cd72"
+    },
+    "hex": "12005075626c696300000000000000000000000000000000000000000000000000008b3387e9c5cdea6ac9e5edbaa115cd72",
+    "name": "channelInfo"
+  },
+  {
+    "event": "MSG_SENT",
+    "fields": {
+      "expected_ack": "01020304",
+      "suggested_timeout": 5000,
+      "type": 0
+    },
+    "hex": "06000102030488130000",
+    "name": "msgSent"
+  },
+  {
+    "event": "CONTACT_MSG_RECV",
+    "fields": {
+      "SNR": 10.0,
+      "path_hash_mode": -1,
+      "path_len": 255,
+      "pubkey_prefix": "b0b0b0b0b0b0",
+      "sender_timestamp": 1700000000,
+      "text": "hello",
+      "txt_type": 0,
+      "type": "PRIV"
+    },
+    "hex": "10280000b0b0b0b0b0b0ff0000f1536568656c6c6f",
+    "name": "contactMsgV3"
+  },
+  {
+    "event": "CHANNEL_MSG_RECV",
+    "fields": {
+      "SNR": 10.0,
+      "channel_idx": 0,
+      "path_hash_mode": 0,
+      "path_len": 0,
+      "sender_timestamp": 1700000000,
+      "text": "Alice: hey all",
+      "txt_type": 0,
+      "type": "CHAN"
+    },
+    "hex": "1128000000000000f15365416c6963653a2068657920616c6c",
+    "name": "channelMsgV3"
+  },
+  {
+    "event": "CHANNEL_DATA_RECV",
+    "fields": {
+      "SNR": 10.0,
+      "channel_idx": 1,
+      "data_len": 4,
+      "data_type": 258,
+      "path_hash_mode": 0,
+      "path_len": 0,
+      "payload": "deadbeef",
+      "type": "DATA"
+    },
+    "hex": "1b2800000100020104deadbeef",
+    "name": "channelData"
+  },
+  {
+    "event": "RAW_DATA",
+    "fields": {
+      "RSSI": -60,
+      "SNR": 10.0,
+      "payload": "010203"
+    },
+    "hex": "8428c4ff010203",
+    "name": "rawData"
+  },
+  {
+    "event": "ACK",
+    "fields": {
+      "code": "01020304",
+      "trip_time": 1200
+    },
+    "hex": "8201020304b0040000",
+    "name": "sendConfirmed"
+  },
+  {
+    "event": "BATTERY",
+    "fields": {
+      "level": 3700,
+      "total_kb": 256,
+      "used_kb": 12
+    },
+    "hex": "0c740e0c00000000010000",
+    "name": "battery"
+  },
+  {
+    "event": "OK",
+    "fields": {},
+    "hex": "00",
+    "name": "ok"
+  },
+  {
+    "event": "ERROR",
+    "fields": {
+      "code_string": "ERR_CODE_NOT_FOUND",
+      "error_code": 2
+    },
+    "hex": "0102",
+    "name": "error"
+  }
+]

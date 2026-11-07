@@ -37,7 +37,8 @@ let package = Package(
                 .product(name: "FCBComposable", package: "FCB"),
                 .product(name: "CoreBluetoothMock", package: "IOS-CoreBluetooth-Mock"),
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
-            ]
+            ],
+            exclude: ["Fixtures"]
         ),
     ],
     swiftLanguageModes: [.v6]
