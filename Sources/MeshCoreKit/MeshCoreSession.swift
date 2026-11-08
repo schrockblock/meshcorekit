@@ -13,6 +13,12 @@ public actor MeshCoreSession {
     static let maxFrameLength = 173
     static let maxBackoff: Duration = .seconds(30)
     static let handshakeTimeout: Duration = .seconds(30)
+    /// A sync step ends on ANY non-push reply. Firmware formats a queued message
+    /// at receive time with `app_target_ver`, which is 0 from boot (MyMesh.cpp:907)
+    /// until a DEVICE_QUERY sets it (:1057), so messages heard after a reboot sit
+    /// in the queue as legacy `0x07`/`0x08` frames (:443-449, :561-567). Waiting
+    /// for a known code would stall on each. `0x0A` alone ends the drain.
+    static let syncStepEnd = Set<UInt8>(0x00..<0x80)
 
     /// Held strongly: FCB's notification streams do not keep the client alive.
     private let central: BluetoothCentralClient
@@ -329,7 +335,7 @@ public actor MeshCoreSession {
 
         while true {
             let reply = try await exchange(MeshCoreCommand.syncNextMessage(),
-                                           collecting: [], until: [0x0A, 0x10, 0x11, 0x1B], timeout: nil)
+                                           collecting: [], until: Self.syncStepEnd, timeout: nil)
             try check(myEpoch, attempt: attempt)
             if case .noMoreMsgs? = reply.last { break }
         }

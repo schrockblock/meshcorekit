@@ -187,6 +187,33 @@ extension CBMBackedTests {
             #expect(!seen.contains { $0.connectionState?.isDisconnectedWithReason == true })
             await h.session.disconnect()
         }
+
+        /// A radio rebooted with no app connected queues messages in the legacy v2
+        /// layout (`app_target_ver` 0, MyMesh.cpp:443-449). A sync answered with one
+        /// is an answered step: the drain syncs again instead of stalling.
+        @Test func legacyMessageFrameDuringHandshakeDrainDoesNotStall() async {
+            // Never advanced: a stalled step would wait forever, not for the 30 s timeout.
+            let h = await makeSessionHarness(clock: TestClock<Duration>())
+            // 0x07 CONTACT_MSG_RECV (v2): prefix(6), path_len, txt_type, ts(4), text.
+            var legacy = Data([0x07])
+            legacy.append(MockMeshCoreDevice.aliceKey.prefix(6))
+            legacy.append(contentsOf: [0xFF, 0x00, 0x00, 0xF1, 0x53, 0x65])
+            legacy.append(Data("old".utf8))
+            h.device.enqueueRawReply(legacy)
+            h.device.enqueueDirectMessage(fromPrefix: MockMeshCoreDevice.aliceKey.prefix(6), text: "after")
+            let events = h.session.events()
+            let connecting = Task { await h.session.connect(radio: h.radio.id) }
+            let (seen, configured) = await collect(events, timeout: .seconds(3)) { $0.isConfigured }
+            #expect(configured)
+            let frames = seen.compactMap(\.frameValue)
+            #expect(frames.contains(.unknown(code: 0x07)))
+            #expect(frames.contains {
+                if case .contactMsgRecvV3(_, _, _, "after") = $0 { return true }
+                return false
+            })
+            await h.session.disconnect()
+            await connecting.value
+        }
     }
 }
 
