@@ -6,8 +6,10 @@ public enum MeshCoreFrameError: Error, Equatable, Sendable {
 
 /// Pure MeshCore companion-protocol codec. No BLE, no actor, no dependency
 /// beyond Foundation. All multi-byte integers little-endian; strings UTF-8;
-/// one frame per BLE write/notification (no length prefix). Wire truth:
-/// docs/superpowers/references/meshcore-protocol-reference.md.
+/// one frame per BLE write/notification (no length prefix). Wire truth is the
+/// firmware source: MeshCore `examples/companion_radio/MyMesh.cpp` at
+/// companion-v1.18.0 (81dbae5). Where a protocol reference document disagrees
+/// with that file, the firmware wins.
 public enum MeshCoreCommand {
     /// 0x01, byte1 0x03 (requested version), 6 reserved spaces, then app name.
     public static func appStart(appName: String) -> Data {
