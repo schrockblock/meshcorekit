@@ -58,6 +58,8 @@ public actor MeshCoreSession {
     /// cancelled loop already handed to the actor is dropped.
     private var notificationLink: UInt64 = 0
     private var reconnectTask: Task<Void, Never>?
+    /// Watches a configured link for its loss (see `startDisconnectWatch`).
+    private var disconnectWatchTask: Task<Void, Never>?
 
     /// FIFO command slot. FCB holds one pending write per characteristic and a
     /// second write fails the first, so every write goes through here. The slot
@@ -169,6 +171,8 @@ public actor MeshCoreSession {
     private func tearDownLink() async {
         reconnectTask?.cancel()
         reconnectTask = nil
+        disconnectWatchTask?.cancel()
+        disconnectWatchTask = nil
         // A stuck attempt (an FCB op that never resolves) would otherwise keep
         // connect() suspended forever: resolve it as superseded.
         abortAttempt(nil, CancellationError())
@@ -257,7 +261,7 @@ public actor MeshCoreSession {
 
     /// Watches the adapter for the whole attempt: once it has been `.poweredOn`,
     /// leaving that state while still `.connecting`/`.configuring` fails the
-    /// attempt (retryably).
+    /// attempt (retryably). After `.configured` the disconnect watch takes over.
     private func startAttemptPowerWatch(attempt id: UInt64) -> Task<Void, Never> {
         let states = central.state()
         return Task { [weak self] in
@@ -294,6 +298,9 @@ public actor MeshCoreSession {
         if connectionState != .connecting { setState(.connecting) }
         try await waitForPoweredOn(epoch: myEpoch, attempt: attempt)
         attemptPassedPowerGate = attempt
+        // Subscribe now, so FCB's (asynchronous) registration is done long before
+        // the handshake ends; a later subscription could miss an immediate drop.
+        let linkEvents = central.events()
         // retrievePeripherals (not scan) is the only way this session finds a radio. It also
         // re-stores the live peripheral object in FCB, replacing one CoreBluetooth invalidated
         // in a power cycle.
@@ -345,6 +352,7 @@ public actor MeshCoreSession {
         radioInfo = info
         setState(.connected)
         emit(.configured(info))
+        startDisconnectWatch(radio: radio, epoch: myEpoch, events: linkEvents)
         // A `0x83` during the handshake may name a message queued after the
         // handshake's last sync: drain once more. Only then, so the handshake's
         // write sequence stays fixed.
@@ -754,6 +762,42 @@ public actor MeshCoreSession {
     }
 
     // MARK: - Reconnect
+
+    /// FCB's `events()` is process-global: only THIS radio's didDisconnect counts.
+    /// A non-poweredOn state counts too: iOS sends no didDisconnect on power-off.
+    private func startDisconnectWatch(radio: UUID, epoch myEpoch: UInt64, events: AsyncStream<CentralEvent>) {
+        disconnectWatchTask?.cancel()
+        disconnectWatchTask = Task { [weak self] in
+            for await event in events {
+                switch event {
+                case .didDisconnect(let peripheral, _) where peripheral.id == radio:
+                    await self?.handleLinkLost(radio: radio, epoch: myEpoch)
+                    return
+                case .didUpdateState(let state) where state != .poweredOn:
+                    await self?.handleLinkLost(radio: radio, epoch: myEpoch)
+                    return
+                default:
+                    continue
+                }
+            }
+        }
+    }
+
+    /// The configured link is gone. Its notification loop, command slot and drain
+    /// lock belong to it: a power-off fails no FCB op and sends no didDisconnect,
+    /// so a write in flight now may never return and must not hold the slot (or
+    /// the drain lock) for the next link.
+    private func handleLinkLost(radio: UUID, epoch myEpoch: UInt64) {
+        guard myEpoch == epoch, connectionState == .connected else { return }
+        logger.error("link lost, reconnecting")
+        disconnectWatchTask = nil
+        stopNotificationLoop()
+        resetSlot()
+        isDraining = false
+        drainRequested = false
+        drainGeneration &+= 1
+        scheduleReconnect(radio: radio, epoch: myEpoch)
+    }
 
     private func scheduleReconnect(radio: UUID, epoch myEpoch: UInt64) {
         setState(.reconnecting(attempt: 1))
