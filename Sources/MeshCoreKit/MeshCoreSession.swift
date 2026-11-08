@@ -455,7 +455,10 @@ public actor MeshCoreSession {
             let reply = try await exchange(MeshCoreCommand.getChannel(index: index), collecting: [],
                                            until: [0x12, 0x01], timeout: Self.commandTimeout)
             switch reply.last {
-            case .channelInfo(let index, let name, let secret)?:
+            case .channelInfo(let replyIndex, let name, let secret)?:
+                // A late reply to an earlier, timed-out getChannel can answer this
+                // one. Fail loudly rather than list a slot under the wrong index.
+                guard replyIndex == index else { throw MeshCoreSessionError.radioError(code: nil) }
                 result.append(MeshCoreChannel(index: index, name: name, secret: secret))
             case .error(let code)?:
                 throw MeshCoreSessionError.radioError(code: code)
@@ -589,14 +592,16 @@ public actor MeshCoreSession {
             } catch {
                 return
             }
-            await self?.exchangeTimedOut(timer)
+            await self?.exchangeTimedOut(seq, timer: timer)
         }
         inFlight = exchange
     }
 
     /// Fails the caller. The slot stays held until the write returns (`exchangeEnded`).
-    private func exchangeTimedOut(_ timer: UInt64) {
-        guard inFlight != nil, timer == timerSeq else { return }
+    /// Both checks are needed: handshake exchanges arm no timer, so `timerSeq`
+    /// alone cannot tell a stale timer from the current exchange's.
+    private func exchangeTimedOut(_ seq: UInt64, timer: UInt64) {
+        guard inFlight?.seq == seq, timer == timerSeq else { return }
         finishExchange(.failure(MeshCoreSessionError.timedOut))
     }
 

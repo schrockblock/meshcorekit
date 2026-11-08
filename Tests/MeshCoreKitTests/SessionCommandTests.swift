@@ -493,5 +493,29 @@ extension CBMBackedTests {
             device.onWrite = nil
             await h.session.disconnect()
         }
+
+        /// A late CHANNEL_INFO from an earlier, timed-out `getChannel(3)` answers
+        /// `getChannel(0)`. `channels()` throws instead of listing slot 3 as slot 0.
+        @Test func channelReplyForTheWrongIndexThrows() async {
+            let h = await connected()
+            let device = h.device
+            device.silentCommands = [0x1F]
+            device.onWrite = { data in
+                guard data.first == 0x1F else { return }
+                // RESP_CODE_CHANNEL_INFO (MyMesh.cpp:1756-1763) for slot 3, whatever was asked.
+                var reply = Data([0x12, 3])
+                reply.append(Data("Other".utf8))
+                reply.append(Data(repeating: 0, count: 32 - 5))
+                reply.append(Data(repeating: 0x33, count: 16))
+                device.injectRawFrame(reply)
+            }
+            let session = h.session
+            let call = Outcome.start { try await session.channels() }
+            #expect(await call.wait(timeout: .seconds(3)))
+            #expect(call.error == .radioError(code: nil))
+            #expect(call.value == nil)
+            device.onWrite = nil
+            await h.session.disconnect()
+        }
     }
 }
