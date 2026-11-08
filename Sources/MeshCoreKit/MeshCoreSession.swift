@@ -11,6 +11,12 @@ public actor MeshCoreSession {
     /// The `.disconnected(reason:)` a radio reporting firmware code below 3 ends in.
     public static let firmwareTooOldReason = "firmware too old"
     static let maxFrameLength = 173
+    /// Silence bound for the typed commands.
+    static let commandTimeout: Duration = .seconds(5)
+    /// Firmware below this code has no `CMD_SEND_CHANNEL_DATA` (added in companion v1.15.0).
+    static let channelDataFirmware: UInt8 = 11
+    /// Message frames go to events only; `request` never collects or ends on them.
+    static let messageCodes: Set<UInt8> = [0x10, 0x11, 0x1B]
     static let maxBackoff: Duration = .seconds(30)
     static let handshakeTimeout: Duration = .seconds(30)
     /// A sync step ends on ANY non-push reply. Firmware formats a queued message
@@ -69,6 +75,17 @@ public actor MeshCoreSession {
     /// A late FCB result carries an old `seq` and is ignored.
     private var exchangeSeq: UInt64 = 0
     private var inFlight: InFlightExchange?
+    /// The exchange whose FCB write has not returned yet. An exchange that ends
+    /// before its write returns (a silence timeout) keeps the slot until it does:
+    /// the next command's write would otherwise replace FCB's pending continuation.
+    private var writePending: UInt64?
+    /// The slot generation to release once `writePending`'s write returns.
+    private var releaseOnWriteReturn: (seq: UInt64, generation: UInt64)?
+    /// Bumped every time a silence timer is armed, so a timer that was replaced
+    /// (or cancelled just as it fired) does nothing.
+    private var timerSeq: UInt64 = 0
+    /// The last completed handshake's radio, for the firmware gate.
+    private var radioInfo: MeshCoreRadioInfo?
 
     /// Drain lock, held by the handshake and by each steady-state drain. A `0x83`
     /// that arrives while it is held sets `drainRequested` instead of starting a
@@ -325,6 +342,7 @@ public actor MeshCoreSession {
         }
         isDraining = false
         logger.notice("attempt \(attempt): configured")
+        radioInfo = info
         setState(.connected)
         emit(.configured(info))
         // A `0x83` during the handshake may name a message queued after the
@@ -401,22 +419,95 @@ public actor MeshCoreSession {
         throw CancellationError()   // the stream only ends when this task is cancelled
     }
 
+    // MARK: - Commands
+
+    /// Generic command primitive. Takes the command slot, so it cannot interleave
+    /// with the drain or another command. Writes `frame` and returns every reply
+    /// whose code is in `collecting`, ending with the first whose code is in
+    /// `until`. Message frames (`0x10`, `0x11`, `0x1B`) always go to events instead.
+    /// `timeout` is silence: it restarts on every collected frame. A `01` reply is
+    /// not special: list `0x01` in `until` and inspect it.
+    public func request(_ frame: Data, collecting: Set<UInt8>, until: Set<UInt8>,
+                        timeout: Duration) async throws -> [MeshCoreFrame] {
+        try requireConnected()
+        return try await exchange(frame, collecting: collecting.subtracting(Self.messageCodes),
+                                  until: until.subtracting(Self.messageCodes), timeout: timeout)
+    }
+
+    /// Returns when the radio replies OK (queued, not transmitted).
+    public func sendChannelData(channelIndex: UInt8, dataType: UInt16, payload: Data) async throws {
+        try requireConnected()
+        guard let info = radioInfo, info.firmwareCode >= Self.channelDataFirmware else {
+            throw MeshCoreSessionError.firmwareTooOld
+        }
+        let frame = MeshCoreCommand.sendChannelData(channelIndex: channelIndex, dataType: dataType, payload: payload)
+        try Self.expectOK(try await exchange(frame, collecting: [], until: [0x00, 0x01],
+                                             timeout: Self.commandTimeout))
+    }
+
+    /// Every slot below DEVICE_INFO's `max_channels`, empty ones included (name
+    /// "", zero secret). One exchange per slot.
+    public func channels() async throws -> [MeshCoreChannel] {
+        try requireConnected()
+        let count = radioInfo?.maxChannels ?? 0
+        var result: [MeshCoreChannel] = []
+        for index in 0..<count {
+            let reply = try await exchange(MeshCoreCommand.getChannel(index: index), collecting: [],
+                                           until: [0x12, 0x01], timeout: Self.commandTimeout)
+            switch reply.last {
+            case .channelInfo(let index, let name, let secret)?:
+                result.append(MeshCoreChannel(index: index, name: name, secret: secret))
+            case .error(let code)?:
+                throw MeshCoreSessionError.radioError(code: code)
+            default:
+                throw MeshCoreSessionError.radioError(code: nil)   // no or undecodable terminator
+            }
+        }
+        return result
+    }
+
+    /// Stores `name` and a 16-byte `secret` in slot `index`. An empty name and a
+    /// zero secret clear the slot. Any other secret length throws
+    /// `.radioError(code: nil)` without writing.
+    public func setChannel(index: UInt8, name: String, secret: Data) async throws {
+        try requireConnected()
+        guard secret.count == 16 else { throw MeshCoreSessionError.radioError(code: nil) }
+        try Self.expectOK(try await exchange(MeshCoreCommand.setChannel(index: index, name: name, secret: secret),
+                                             collecting: [], until: [0x00, 0x01], timeout: Self.commandTimeout))
+    }
+
+    private func requireConnected() throws {
+        guard connectionState == .connected else { throw MeshCoreSessionError.notConnected }
+    }
+
+    /// `00` succeeds, `01` is the radio's error. Anything else, including a
+    /// terminator that did not decode (the exchange then ends with nothing), throws.
+    private static func expectOK(_ reply: [MeshCoreFrame]) throws {
+        switch reply.last {
+        case .ok?: return
+        case .error(let code)?: throw MeshCoreSessionError.radioError(code: code)
+        default: throw MeshCoreSessionError.radioError(code: nil)
+        }
+    }
+
     // MARK: - Command slot
 
     /// Takes the FIFO slot, writes `frame`, ends on a reply whose first byte is in `until`.
-    /// `timeout` nil: bounded only by the 30 s handshake timer.
+    /// `timeout` nil: bounded only by the 30 s handshake timer. Checks, in order:
+    /// a link, then the 173-byte limit, then the link's write maximum.
     private func exchange(_ frame: Data, collecting: Set<UInt8>, until: Set<UInt8>,
                           timeout: Duration?) async throws -> [MeshCoreFrame] {
-        guard frame.count <= Self.maxFrameLength else { throw MeshCoreSessionError.frameTooLarge }
         guard let radio = radioID else { throw MeshCoreSessionError.notConnected }
+        guard frame.count <= Self.maxFrameLength else { throw MeshCoreSessionError.frameTooLarge }
         if frame.count > 20 {
             let maximum = await central.maximumWriteValueLength(radio, .withResponse)
             guard maximum >= frame.count else { throw MeshCoreSessionError.frameTooLarge }
         }
         let generation = try await acquireSlot()
-        defer { releaseSlot(generation) }
         exchangeSeq &+= 1
         let seq = exchangeSeq
+        writePending = seq
+        defer { exchangeEnded(seq, generation: generation) }
         let central = self.central
         return try await withCheckedThrowingContinuation { (completion: CheckedContinuation<[MeshCoreFrame], any Error>) in
             // Installed before the write starts, so a reply that beats FCB's write
@@ -437,8 +528,26 @@ public actor MeshCoreSession {
         }
     }
 
-    /// FCB answered the write of exchange `seq`. Ignored if the exchange already ended.
+    /// Exchange `seq` resumed its caller. The slot goes to the next waiter now if
+    /// its write has returned, else when it does (see `writePending`).
+    private func exchangeEnded(_ seq: UInt64, generation: UInt64) {
+        if writePending == seq {
+            releaseOnWriteReturn = (seq, generation)
+        } else {
+            releaseSlot(generation)
+        }
+    }
+
+    /// FCB answered the write of exchange `seq`. Frees a slot held only for this
+    /// write; otherwise ignored if the exchange already ended.
     private func writeReturned(_ seq: UInt64, _ result: Result<Void, any Error>) {
+        if writePending == seq {
+            writePending = nil
+            if let held = releaseOnWriteReturn, held.seq == seq {
+                releaseOnWriteReturn = nil
+                releaseSlot(held.generation)
+            }
+        }
         guard var exchange = inFlight, exchange.seq == seq else { return }
         if case .failure(let error) = result {
             finishExchange(.failure(error))
@@ -471,6 +580,8 @@ public actor MeshCoreSession {
     private func armExchangeTimer(_ seq: UInt64) {
         guard var exchange = inFlight, exchange.seq == seq, let timeout = exchange.timeout else { return }
         exchange.timer?.cancel()
+        timerSeq &+= 1
+        let timer = timerSeq
         let clock = self.clock
         exchange.timer = Task { [weak self] in
             do {
@@ -478,13 +589,14 @@ public actor MeshCoreSession {
             } catch {
                 return
             }
-            await self?.exchangeTimedOut(seq)
+            await self?.exchangeTimedOut(timer)
         }
         inFlight = exchange
     }
 
-    private func exchangeTimedOut(_ seq: UInt64) {
-        guard let exchange = inFlight, exchange.seq == seq else { return }
+    /// Fails the caller. The slot stays held until the write returns (`exchangeEnded`).
+    private func exchangeTimedOut(_ timer: UInt64) {
+        guard inFlight != nil, timer == timerSeq else { return }
         finishExchange(.failure(MeshCoreSessionError.timedOut))
     }
 
@@ -525,6 +637,8 @@ public actor MeshCoreSession {
     /// write, and its reply may never come), free the slot, fail every waiter.
     private func resetSlot() {
         finishExchange(.failure(MeshCoreSessionError.notConnected))
+        writePending = nil
+        releaseOnWriteReturn = nil
         slotGeneration &+= 1
         slotInUse = false
         let waiters = slotWaiters

@@ -93,6 +93,18 @@ func recording(_ base: BluetoothCentralClient, into log: LockIsolated<[String]>)
     return client
 }
 
+/// Wraps a LIVE central: a write whose first byte is `code` reaches the mock at
+/// once (so its reply arrives), but the call does not return until `gate` opens.
+/// Models a reply notification beating FCB's write completion.
+func gatedWrites(_ base: BluetoothCentralClient, code: UInt8, gate: AsyncGate) -> BluetoothCentralClient {
+    var client = base
+    client.writeValue = { data, id, characteristic, type in
+        try await base.writeValue(data, id, characteristic, type)
+        if data.first == code { await gate.wait() }
+    }
+    return client
+}
+
 /// A closure-backed central for paths CoreBluetoothMock cannot drive
 /// deterministically (adapter authorization, failing or gated connects, backoff
 /// timing). Every endpoint the session can touch is set. It NEVER completes a
@@ -152,13 +164,65 @@ func makeSessionHarness(
     clock: any Clock<Duration> = ContinuousClock(),
     fwVer: UInt8 = 13,
     initialState: CBMManagerState = .poweredOn,
-    extra: [CBMPeripheralSpec] = []
+    extra: [CBMPeripheralSpec] = [],
+    wrap: (BluetoothCentralClient) -> BluetoothCentralClient = { $0 }
 ) async -> SessionHarness {
     let device = MockMeshCoreDevice(now: { Date(timeIntervalSince1970: 2_000_000_000) }, fwVer: fwVer)
     let radio = await makeMockRadio(id: id, device: device, initialState: initialState, extra: extra)
     let log = LockIsolated<[String]>([])
-    let session = MeshCoreSession(central: recording(radio.central, into: log), clock: clock, appName: "test")
+    let session = MeshCoreSession(central: wrap(recording(radio.central, into: log)), clock: clock, appName: "test")
     return SessionHarness(radio: radio, session: session, log: log)
+}
+
+/// Polls until `clock` has a pending sleep (or `timeout`, real time, passes).
+func waitForSleep(_ clock: TestClock<Duration>, timeout: Duration = .seconds(5)) async -> Bool {
+    let real = ContinuousClock()
+    let deadline = real.now.advanced(by: timeout)
+    while real.now < deadline {
+        do {
+            try await clock.checkSuspension()
+        } catch {
+            return true
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return false
+}
+
+/// The outcome of a call started in an unstructured task, polled by tests that
+/// must bound a call that may never return (a task group would wait for it).
+final class Outcome<Value: Sendable>: Sendable {
+    private let box = LockIsolated<Result<Value, any Error>?>(nil)
+    init() {}
+    func set(_ result: Result<Value, any Error>) { box.setValue(result) }
+    var result: Result<Value, any Error>? { box.value }
+    var isDone: Bool { box.value != nil }
+    var error: MeshCoreSessionError? {
+        guard case .failure(let error)? = box.value else { return nil }
+        return error as? MeshCoreSessionError
+    }
+    var value: Value? {
+        guard case .success(let value)? = box.value else { return nil }
+        return value
+    }
+
+    /// Runs `body` in an unstructured task, recording its result.
+    static func start(_ body: @escaping @Sendable () async throws -> Value) -> Outcome {
+        let outcome = Outcome()
+        Task {
+            do {
+                outcome.set(.success(try await body()))
+            } catch {
+                outcome.set(.failure(error))
+            }
+        }
+        return outcome
+    }
+
+    /// Waits up to `timeout` (real time) for the call to finish.
+    func wait(timeout: Duration = .seconds(5)) async -> Bool {
+        await waitUntil(timeout: timeout) { self.isDone }
+    }
 }
 
 // MARK: Clocks and gates
