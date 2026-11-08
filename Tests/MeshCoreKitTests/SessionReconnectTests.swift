@@ -3,9 +3,20 @@ import ComposableArchitecture
 @preconcurrency import CoreBluetoothMock
 import FCBComposable
 import Foundation
-import MeshCoreKit
+@testable import MeshCoreKit
 import MeshCoreMock
 import Testing
+
+/// `waitUntil` for a condition that has to await (an actor property).
+private func pollUntil(timeout: Duration = .seconds(5), _ condition: @Sendable () async -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while clock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
 
 private func failingConnect(_ id: UUID) -> @Sendable () async throws -> Void {
     { throw BluetoothError.connectionFailed(peripheralID: id, underlying: nil) }
@@ -95,11 +106,19 @@ struct SessionBackoffTests {
         let log = LockIsolated<[String]>([])
         let gate = AsyncGate()
         let calls = LockIsolated(0)
-        let central = fakeCentral(radio: id, log: log, connect: {
+        var central = fakeCentral(radio: id, log: log, connect: {
             let n = calls.withValue { count -> Int in count += 1; return count }
             if n == 1 { throw BluetoothError.connectionFailed(peripheralID: id, underlying: nil) }
             await gate.wait()
         })
+        // `runAttempt` reads `state()` synchronously for its power watch: the signal
+        // that a (stale) attempt has started and taken over `currentAttempt`.
+        let stateCalls = LockIsolated(0)
+        let baseState = central.state
+        central.state = {
+            stateCalls.withValue { $0 += 1 }
+            return baseState()
+        }
         let clock = TestClock()
         let session = MeshCoreSession(central: central, clock: clock, appName: "test")
         await session.connect(radio: id)            // attempt 1 fails: the loop sleeps 1 s
@@ -108,8 +127,11 @@ struct SessionBackoffTests {
         let after = session.events()
         let second = Outcome.start { await session.connect(radio: id) }
         #expect(await waitUntil { calls.value == 2 })   // the new connect is held in its BLE connect
+        let statesBefore = stateCalls.value
         await clock.advance(by: .seconds(1))        // the old loop's sleep would end now
-        try? await Task.sleep(for: .milliseconds(100))
+        // A loop that outlived its epoch starts an attempt now, and this wait ends as
+        // soon as it has. A correct session starts none, so the wait runs out.
+        _ = await waitUntil(timeout: .seconds(1)) { stateCalls.value > statesBefore }
         await gate.open()
         let (_, configuring) = await collect(after, timeout: .seconds(2)) { $0 == .connection(.configuring) }
         #expect(configuring)
@@ -191,12 +213,14 @@ extension CBMBackedTests {
             #expect(sawReconnecting)
             #expect(await waitForSleep(clock))   // the loop is in its first backoff sleep
             await h.session.disconnect()
-            let later = h.session.events()
-            for _ in 0..<5 {
-                await clock.advance(by: .seconds(30))
-                try? await Task.sleep(for: .milliseconds(100))
+            let later = h.session.events()   // replays .disconnected(reason: nil)
+            await clock.advance(by: .seconds(30))   // ends the loop's (registered) sleep
+            // A loop that survived the disconnect emits a new state at once; this ends
+            // when it does. A correct session emits none, so the wait runs out.
+            let (seen, resurrected) = await collect(later, timeout: .seconds(1)) {
+                $0.connectionState != nil && $0.connectionState != .disconnected(reason: nil)
             }
-            let (seen, _) = await collect(later, timeout: .milliseconds(200)) { _ in false }
+            #expect(!resurrected)
             #expect(seen.compactMap(\.connectionState) == [.disconnected(reason: nil)])
         }
 
@@ -228,10 +252,15 @@ extension CBMBackedTests {
             let (_, configuring) = await collect(events) { $0 == .connection(.configuring) }
             #expect(configuring)
             #expect(await waitForSleep(clock))   // the handshake timeout's sleep
+            let probe = h.session.events()       // replays .configuring
             await clock.advance(by: .milliseconds(29_900))
-            try? await Task.sleep(for: .milliseconds(100))
-            let (atDeadline, _) = await collect(h.session.events(), timeout: .seconds(1)) { _ in true }
-            #expect(atDeadline.first == .connection(.configuring))
+            // A timeout due before 30 s fires on this advance and leaves `.configuring`;
+            // the wait ends as soon as it does. Otherwise it runs out.
+            let (atDeadline, left) = await collect(probe, timeout: .seconds(1)) {
+                $0.connectionState != nil && $0.connectionState != .configuring
+            }
+            #expect(!left)
+            #expect(atDeadline.compactMap(\.connectionState) == [.configuring])
             let after = h.session.events()
             await clock.advance(by: .milliseconds(200))
             let (_, backedOff) = await collect(after) { $0 == .connection(.reconnecting(attempt: 1)) }
@@ -269,7 +298,9 @@ extension CBMBackedTests {
             let queued = Outcome.start {
                 try await session.request(MeshCoreCommand.getBattery(), collecting: [], until: [0x0C], timeout: .seconds(5))
             }
-            try? await Task.sleep(for: .milliseconds(200))   // let it queue behind the first
+            // Provably waiting for the slot before the drop (else `requireConnected`
+            // would throw `.notConnected` on its own and mask a missing slot reset).
+            #expect(await pollUntil { await session.slotWaiterCount == 1 })
             #expect(!queued.isDone)
             #expect(device.receivedFrames.filter { $0.first == 0x14 }.count == 1)
             h.radio.spec.simulateDisconnection()
@@ -286,6 +317,7 @@ extension CBMBackedTests {
         @Test func staleWriteResultFromAnOldLinkIsIgnored() async {
             let gate = AsyncGate()
             let batteryWrites = LockIsolated(0)
+            let staleWriteFailed = LockIsolated(false)
             let h = await connected { base in
                 var client = base
                 client.writeValue = { data, id, characteristic, type in
@@ -294,6 +326,7 @@ extension CBMBackedTests {
                     let n = batteryWrites.withValue { count -> Int in count += 1; return count }
                     if n == 1 {
                         await gate.wait()
+                        staleWriteFailed.setValue(true)
                         throw BluetoothError.operationCancelled
                     }
                 }
@@ -316,8 +349,10 @@ extension CBMBackedTests {
             }
             #expect(await waitUntil { batteryWrites.value == 2 })
             await gate.open()                          // the old link's write fails, late
-            try? await Task.sleep(for: .milliseconds(200))
-            #expect(!current.isDone)
+            #expect(await waitUntil { staleWriteFailed.value })
+            // If the late failure reached the new exchange, `current` ends at once and
+            // this wait with it. Otherwise it runs out.
+            #expect(!(await current.wait(timeout: .seconds(1))))
             h.device.injectRawFrame(batteryReply)
             #expect(await current.wait(timeout: .seconds(2)))
             #expect(current.value?.count == 1)

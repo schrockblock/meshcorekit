@@ -67,6 +67,8 @@ public actor MeshCoreSession {
     private var slotInUse = false
     /// Each waiter is resumed with the generation the slot was handed over in.
     private var slotWaiters: [CheckedContinuation<UInt64, any Error>] = []
+    /// Tests only (internal, via `@testable`): commands queued for the slot.
+    var slotWaiterCount: Int { slotWaiters.count }
     /// Bumped by `resetSlot()` on every link teardown. A holder that never
     /// returns must not hold the slot for the next link; a stale holder that does
     /// return releases nothing.
