@@ -1,0 +1,608 @@
+@preconcurrency import CoreBluetooth
+import FCBComposable
+import Foundation
+import os
+
+/// One MeshCore companion radio over BLE (Nordic UART): APP_START handshake,
+/// command exchanges, reconnect. Ported from MeshtasticKit's `MeshtasticSession`.
+/// Connects ONLY via `retrievePeripherals`; it never scans (FCB has one scan per
+/// process, and scanning belongs to `MeshCoreScanner`).
+public actor MeshCoreSession {
+    /// The `.disconnected(reason:)` a radio reporting firmware code below 3 ends in.
+    public static let firmwareTooOldReason = "firmware too old"
+    static let maxFrameLength = 173
+    static let maxBackoff: Duration = .seconds(30)
+    static let handshakeTimeout: Duration = .seconds(30)
+
+    /// Held strongly: FCB's notification streams do not keep the client alive.
+    private let central: BluetoothCentralClient
+    private let clock: any Clock<Duration>
+    private let appName: String
+    private let logger = Logger(subsystem: "MeshCoreKit", category: "MeshCoreSession")
+    private nonisolated let hub = EventHub()
+
+    /// Bumped by every `connect`/`disconnect`. Attempts and the reconnect loop
+    /// re-check it after every await (FCB continuations ignore task cancellation),
+    /// so work begun for a superseded link can never emit state or touch BLE for
+    /// the current one.
+    private var epoch: UInt64 = 0
+    private var radioID: UUID?
+    private var attemptTask: Task<Void, any Error>?
+    /// The attempt `runAttempt` is waiting on. Its outcome is SESSION-owned: the
+    /// attempt task, the handshake timeout, the adapter leaving `.poweredOn`, or
+    /// teardown, whichever comes first, resolves it. An attempt that lost the race
+    /// is abandoned: its id no longer matches, so every `check` in it throws and
+    /// it can never emit state or touch BLE again.
+    private var attemptSeq: UInt64 = 0
+    private var currentAttempt: UInt64 = 0
+    /// The last attempt whose `waitForPoweredOn` returned (see `adapterLeftPoweredOn`).
+    private var attemptPassedPowerGate: UInt64 = 0
+    private var attemptOutcome: CheckedContinuation<Result<Void, any Error>, Never>?
+    private var notificationTask: Task<Void, Never>?
+    /// Bumped whenever a notification loop starts or stops, so a notification a
+    /// cancelled loop already handed to the actor is dropped.
+    private var notificationLink: UInt64 = 0
+    private var reconnectTask: Task<Void, Never>?
+
+    /// FIFO command slot. FCB holds one pending write per characteristic and a
+    /// second write fails the first, so every write goes through here. The slot
+    /// covers the write AND its reply.
+    private var slotInUse = false
+    /// Each waiter is resumed with the generation the slot was handed over in.
+    private var slotWaiters: [CheckedContinuation<UInt64, any Error>] = []
+    /// Bumped by `resetSlot()` on every link teardown. A holder that never
+    /// returns must not hold the slot for the next link; a stale holder that does
+    /// return releases nothing.
+    private var slotGeneration: UInt64 = 0
+    /// The exchange the slot holder is waiting on. Its completion is
+    /// SESSION-owned: write and terminating reply both seen, an FCB write error,
+    /// a silence timeout, or teardown (`.notConnected`), whichever comes first.
+    /// A late FCB result carries an old `seq` and is ignored.
+    private var exchangeSeq: UInt64 = 0
+    private var inFlight: InFlightExchange?
+
+    private struct InFlightExchange {
+        let seq: UInt64
+        let collecting: Set<UInt8>
+        let until: Set<UInt8>
+        let timeout: Duration?
+        let completion: CheckedContinuation<[MeshCoreFrame], any Error>
+        var frames: [MeshCoreFrame] = []
+        var writeReturned = false
+        var replyEnded = false
+        var timer: Task<Void, Never>?
+    }
+
+    public init(central: BluetoothCentralClient,
+                clock: any Clock<Duration> = ContinuousClock(),
+                appName: String) {
+        self.central = central
+        self.clock = clock
+        self.appName = appName
+    }
+
+    // MARK: - Events
+
+    /// Multi-subscriber. Registration is synchronous, so a stream created before
+    /// `connect` sees every event of that connect. The current connection state
+    /// is replayed first; nothing else is buffered for late subscribers.
+    public nonisolated func events() -> AsyncStream<MeshCoreEvent> { hub.subscribe() }
+
+    private var connectionState: MeshCoreConnectionState { hub.connection }
+    private func setState(_ state: MeshCoreConnectionState) { hub.setConnection(state) }
+    private func emit(_ event: MeshCoreEvent) { hub.emit(event) }
+
+    // MARK: - Connect / disconnect
+
+    /// Connects via `retrievePeripherals` (never scans, including on reconnect),
+    /// superseding any current link. Always emits `.connecting` first. Returns once
+    /// the first attempt resolves: `.connected` + `.configured` emitted, or a
+    /// failure state emitted. CoreBluetooth connects do not time out, so for an
+    /// out-of-range radio this suspends until it appears or `disconnect()` is called.
+    public func connect(radio: UUID) async {
+        epoch &+= 1
+        let myEpoch = epoch
+        // Before any await: even a connect superseded at once has emitted it.
+        setState(.connecting)
+        await tearDownLink()
+        guard myEpoch == epoch else { return }
+        radioID = radio
+        let outcome = await runAttempt(radio: radio, epoch: myEpoch)
+        guard myEpoch == epoch else { return }
+        switch outcome {
+        case .connected, .superseded:
+            return
+        case .terminal(let reason):
+            logger.error("connect attempt failed for good: \(reason, privacy: .public)")
+            radioID = nil
+            setState(.disconnected(reason: reason))
+        case .retryable(let reason):
+            logger.error("connect attempt failed: \(reason, privacy: .public)")
+            scheduleReconnect(radio: radio, epoch: myEpoch)
+        }
+    }
+
+    public func disconnect() async {
+        epoch &+= 1
+        let myEpoch = epoch
+        await tearDownLink()
+        guard myEpoch == epoch else { return }
+        setState(.disconnected(reason: nil))
+    }
+
+    /// Cancels the current link's tasks and drops its BLE connection. Callers bump
+    /// `epoch` first, so nothing cancelled here can emit afterwards.
+    private func tearDownLink() async {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        // A stuck attempt (an FCB op that never resolves) would otherwise keep
+        // connect() suspended forever: resolve it as superseded.
+        abortAttempt(nil, CancellationError())
+        attemptTask?.cancel()
+        attemptTask = nil
+        stopNotificationLoop()
+        resetSlot()
+        let old = radioID
+        radioID = nil
+        if let old { try? await central.disconnect(old) }
+    }
+
+    private enum AttemptOutcome {
+        case connected, superseded, terminal(String), retryable(String)
+    }
+
+    /// A cause retrying cannot fix: the session ends `.disconnected(reason:)`.
+    private struct TerminalFailure: Error {
+        let reason: String
+    }
+
+    /// The handshake did not finish within `handshakeTimeout`.
+    private struct HandshakeTimedOut: Error {}
+    /// The adapter left `.poweredOn` mid-attempt (iOS reports a power-off as a
+    /// state change only; the session ends the attempt itself instead of waiting on FCB).
+    private struct AdapterLeftPoweredOn: Error {}
+    /// The radio answered a handshake step with something other than its reply. Retryable.
+    private struct HandshakeRejected: Error, CustomStringConvertible {
+        let step: String
+        let reply: MeshCoreFrame?
+        var description: String { "\(step) answered \(reply.map { String(describing: $0) } ?? "nothing")" }
+    }
+
+    /// Runs one attempt in its own task, so `disconnect()` can cancel the parts
+    /// that do honor cancellation (the powered-on wait), and waits on the
+    /// session-owned outcome rather than on the task itself.
+    private func runAttempt(radio: UUID, epoch myEpoch: UInt64) async -> AttemptOutcome {
+        attemptSeq &+= 1
+        let id = attemptSeq
+        currentAttempt = id
+        let task = Task { try await self.attemptConnect(radio: radio, epoch: myEpoch, attempt: id) }
+        attemptTask = task
+        let powerWatch = startAttemptPowerWatch(attempt: id)
+        let result: Result<Void, any Error> = await withCheckedContinuation { outcome in
+            attemptOutcome = outcome
+            Task {   // actor-isolated: resolves on the session
+                let finished = await task.result
+                self.resolveAttempt(id, finished)
+            }
+        }
+        powerWatch.cancel()
+        if attemptTask == task { attemptTask = nil }
+        switch result {
+        case .success:
+            return .connected
+        case .failure(let error):
+            guard myEpoch == epoch, !(error is CancellationError) else { return .superseded }
+            // Terminal or not, drop whatever link the attempt got: a radio whose
+            // firmware is too old is connected and subscribed by then.
+            stopNotificationLoop()
+            resetSlot()
+            try? await central.disconnect(radio)
+            guard myEpoch == epoch else { return .superseded }
+            if let terminal = error as? TerminalFailure { return .terminal(terminal.reason) }
+            return .retryable(String(describing: error))
+        }
+    }
+
+    /// The attempt task finished (either way). Ignored if the attempt was already
+    /// resolved by a timeout, a power-off or teardown.
+    private func resolveAttempt(_ id: UInt64, _ result: Result<Void, any Error>) {
+        guard id == currentAttempt, let outcome = attemptOutcome else { return }
+        attemptOutcome = nil
+        outcome.resume(returning: result)
+    }
+
+    /// Fails attempt `id` (any current attempt when nil) now, abandoning whatever
+    /// FCB call it is suspended in.
+    private func abortAttempt(_ id: UInt64?, _ error: any Error) {
+        guard let outcome = attemptOutcome, id == nil || id == currentAttempt else { return }
+        attemptOutcome = nil
+        currentAttempt = 0
+        attemptTask?.cancel()
+        outcome.resume(returning: .failure(error))
+    }
+
+    /// Watches the adapter for the whole attempt: once it has been `.poweredOn`,
+    /// leaving that state while still `.connecting`/`.configuring` fails the
+    /// attempt (retryably).
+    private func startAttemptPowerWatch(attempt id: UInt64) -> Task<Void, Never> {
+        let states = central.state()
+        return Task { [weak self] in
+            var sawPoweredOn = false
+            for await state in states {
+                if state == .poweredOn {
+                    sawPoweredOn = true
+                } else if await self?.adapterLeftPoweredOn(attempt: id, watchSawPoweredOn: sawPoweredOn) ?? true {
+                    return
+                }
+            }
+        }
+    }
+
+    /// FCB registers the watch's state stream asynchronously, so a power-off just
+    /// after `waitForPoweredOn` returned can arrive as the stream's REPLAY: the
+    /// watch then never saw `.poweredOn` itself. The attempt having passed its
+    /// powered-on gate counts as "was powered on". Returns whether the watch is done.
+    private func adapterLeftPoweredOn(attempt id: UInt64, watchSawPoweredOn: Bool) -> Bool {
+        guard watchSawPoweredOn || attemptPassedPowerGate == id else { return false }
+        guard connectionState == .connecting || connectionState == .configuring else { return true }
+        logger.error("adapter left poweredOn during a connect attempt")
+        abortAttempt(id, AdapterLeftPoweredOn())
+        return true
+    }
+
+    private func check(_ myEpoch: UInt64, attempt: UInt64) throws {
+        if myEpoch != epoch || attempt != currentAttempt || Task.isCancelled { throw CancellationError() }
+    }
+
+    private func attemptConnect(radio: UUID, epoch myEpoch: UInt64, attempt: UInt64) async throws {
+        try check(myEpoch, attempt: attempt)
+        // connect() already emitted it for its first attempt; reconnect attempts emit it here.
+        if connectionState != .connecting { setState(.connecting) }
+        try await waitForPoweredOn(epoch: myEpoch, attempt: attempt)
+        attemptPassedPowerGate = attempt
+        // retrievePeripherals (not scan) is the only way this session finds a radio. It also
+        // re-stores the live peripheral object in FCB, replacing one CoreBluetooth invalidated
+        // in a power cycle.
+        let known = await central.retrievePeripherals([radio])
+        try check(myEpoch, attempt: attempt)
+        guard known.contains(where: { $0.id == radio }) else {
+            throw TerminalFailure(reason: "radio not found")
+        }
+        // One notice per step, so a device log shows which step an attempt stalls in
+        // (connect has no timeout of its own: it waits for an out-of-range radio).
+        logger.notice("attempt \(attempt): connecting")
+        _ = try await central.connect(radio, ConnectOptions?.none)
+        try check(myEpoch, attempt: attempt)
+        logger.notice("attempt \(attempt): connected, discovering services")
+        _ = try await central.discoverServices(radio, [MeshCoreGATT.serviceUUID])
+        try check(myEpoch, attempt: attempt)
+        logger.notice("attempt \(attempt): discovering characteristics")
+        _ = try await central.discoverCharacteristics(
+            radio, MeshCoreGATT.serviceUUID, [MeshCoreGATT.rxUUID, MeshCoreGATT.txUUID]
+        )
+        try check(myEpoch, attempt: attempt)
+        // Take the stream BEFORE enabling notify: FCB registers it before
+        // `notifications(...)` returns, so no reply is lost.
+        let notifications = central.notifications(radio, MeshCoreGATT.txUUID)
+        logger.notice("attempt \(attempt): subscribing to TX")
+        try await central.setNotify(true, radio, MeshCoreGATT.txUUID)
+        try check(myEpoch, attempt: attempt)
+        startNotificationLoop(notifications)
+
+        setState(.configuring)
+        let timeout = startHandshakeTimeout(epoch: myEpoch, attempt: attempt)
+        defer { timeout.cancel() }
+        let info = try await handshake(epoch: myEpoch, attempt: attempt)
+        try check(myEpoch, attempt: attempt)
+        logger.notice("attempt \(attempt): configured")
+        setState(.connected)
+        emit(.configured(info))
+    }
+
+    /// `APP_START` → `DEVICE_QUERY` → set time (any reply) → sync until `0x0A`.
+    /// Contacts and channels are not fetched here.
+    private func handshake(epoch myEpoch: UInt64, attempt: UInt64) async throws -> MeshCoreRadioInfo {
+        let appStart = try await exchange(MeshCoreCommand.appStart(appName: appName),
+                                          collecting: [], until: [0x05, 0x01], timeout: nil)
+        try check(myEpoch, attempt: attempt)
+        guard case .selfInfo(let publicKey, let name, let frequencyKHz, let bandwidthHz,
+                             let spreadingFactor, let codingRate)? = appStart.last else {
+            throw HandshakeRejected(step: "APP_START", reply: appStart.last)
+        }
+
+        let query = try await exchange(MeshCoreCommand.deviceQuery(),
+                                       collecting: [], until: [0x0D, 0x01], timeout: nil)
+        try check(myEpoch, attempt: attempt)
+        guard case .deviceInfo(let firmwareCode, let maxChannels, _)? = query.last else {
+            throw HandshakeRejected(step: "DEVICE_QUERY", reply: query.last)
+        }
+        guard firmwareCode >= 3 else { throw TerminalFailure(reason: Self.firmwareTooOldReason) }
+
+        // Firmware answers `01 06` when the radio's clock is ahead of ours: not fatal.
+        let now = UInt32(clamping: Int64(Date().timeIntervalSince1970))
+        let setTime = try await exchange(MeshCoreCommand.setDeviceTime(now),
+                                         collecting: [], until: [0x00, 0x01], timeout: nil)
+        try check(myEpoch, attempt: attempt)
+        if case .error(let code)? = setTime.last {
+            logger.notice("set time refused (code \(code.map(String.init) ?? "none", privacy: .public)), continuing")
+        }
+
+        while true {
+            let reply = try await exchange(MeshCoreCommand.syncNextMessage(),
+                                           collecting: [], until: [0x0A, 0x10, 0x11, 0x1B], timeout: nil)
+            try check(myEpoch, attempt: attempt)
+            if case .noMoreMsgs? = reply.last { break }
+        }
+
+        return MeshCoreRadioInfo(publicKey: publicKey, name: name, frequencyKHz: frequencyKHz,
+                                 bandwidthHz: bandwidthHz, spreadingFactor: spreadingFactor,
+                                 codingRate: codingRate, firmwareCode: firmwareCode, maxChannels: maxChannels)
+    }
+
+    /// CoreBluetooth silently drops commands issued before `.poweredOn`, and
+    /// `retrievePeripherals` returns [] until then, so wait. FCB's state stream
+    /// replays the current state, so this returns at once when already on.
+    private func waitForPoweredOn(epoch myEpoch: UInt64, attempt: UInt64) async throws {
+        var reportedOff = false
+        for await state in central.state() {
+            try check(myEpoch, attempt: attempt)
+            switch state {
+            case .poweredOn:
+                return
+            case .poweredOff:
+                if !reportedOff {
+                    reportedOff = true
+                    emit(.adapterUnavailable(.poweredOff))
+                }
+            case .unauthorized:
+                emit(.adapterUnavailable(.unauthorized))
+                throw TerminalFailure(reason: "unauthorized")
+            case .unsupported:
+                emit(.adapterUnavailable(.unsupported))
+                throw TerminalFailure(reason: "unsupported")
+            default:
+                continue   // .unknown / .resetting: CoreBluetooth is still settling
+            }
+        }
+        throw CancellationError()   // the stream only ends when this task is cancelled
+    }
+
+    // MARK: - Command slot
+
+    /// Takes the FIFO slot, writes `frame`, ends on a reply whose first byte is in `until`.
+    /// `timeout` nil: bounded only by the 30 s handshake timer.
+    private func exchange(_ frame: Data, collecting: Set<UInt8>, until: Set<UInt8>,
+                          timeout: Duration?) async throws -> [MeshCoreFrame] {
+        guard frame.count <= Self.maxFrameLength else { throw MeshCoreSessionError.frameTooLarge }
+        guard let radio = radioID else { throw MeshCoreSessionError.notConnected }
+        if frame.count > 20 {
+            let maximum = await central.maximumWriteValueLength(radio, .withResponse)
+            guard maximum >= frame.count else { throw MeshCoreSessionError.frameTooLarge }
+        }
+        let generation = try await acquireSlot()
+        defer { releaseSlot(generation) }
+        exchangeSeq &+= 1
+        let seq = exchangeSeq
+        let central = self.central
+        return try await withCheckedThrowingContinuation { (completion: CheckedContinuation<[MeshCoreFrame], any Error>) in
+            // Installed before the write starts, so a reply that beats FCB's write
+            // completion is still caught.
+            inFlight = InFlightExchange(seq: seq, collecting: collecting, until: until,
+                                        timeout: timeout, completion: completion)
+            armExchangeTimer(seq)
+            Task {   // actor-isolated: completes on the session
+                let result: Result<Void, any Error>
+                do {
+                    try await central.writeValue(frame, radio, MeshCoreGATT.rxUUID, .withResponse)
+                    result = .success(())
+                } catch {
+                    result = .failure(error)
+                }
+                self.writeReturned(seq, result)
+            }
+        }
+    }
+
+    /// FCB answered the write of exchange `seq`. Ignored if the exchange already ended.
+    private func writeReturned(_ seq: UInt64, _ result: Result<Void, any Error>) {
+        guard var exchange = inFlight, exchange.seq == seq else { return }
+        if case .failure(let error) = result {
+            finishExchange(.failure(error))
+            return
+        }
+        exchange.writeReturned = true
+        inFlight = exchange
+        if exchange.replyEnded { finishExchange(.success(exchange.frames)) }
+    }
+
+    /// A non-push reply. Collected if asked for; ends the exchange's reply side if
+    /// its code is in `until`. Anything unasked for is dropped.
+    private func offerReply(_ frame: MeshCoreFrame, code: UInt8) {
+        guard var exchange = inFlight, !exchange.replyEnded else { return }
+        let ends = exchange.until.contains(code)
+        guard ends || exchange.collecting.contains(code) else { return }
+        exchange.frames.append(frame)
+        if ends { exchange.replyEnded = true }
+        inFlight = exchange
+        if ends {
+            if exchange.writeReturned { finishExchange(.success(exchange.frames)) }
+        } else {
+            armExchangeTimer(exchange.seq)
+        }
+    }
+
+    /// (Re)starts the in-flight exchange's silence timer, if it has a timeout.
+    private func armExchangeTimer(_ seq: UInt64) {
+        guard var exchange = inFlight, exchange.seq == seq, let timeout = exchange.timeout else { return }
+        exchange.timer?.cancel()
+        let clock = self.clock
+        exchange.timer = Task { [weak self] in
+            do {
+                try await clock.sleep(for: timeout)
+            } catch {
+                return
+            }
+            await self?.exchangeTimedOut(seq)
+        }
+        inFlight = exchange
+    }
+
+    private func exchangeTimedOut(_ seq: UInt64) {
+        guard let exchange = inFlight, exchange.seq == seq else { return }
+        finishExchange(.failure(MeshCoreSessionError.timedOut))
+    }
+
+    private func finishExchange(_ result: Result<[MeshCoreFrame], any Error>) {
+        guard let exchange = inFlight else { return }
+        inFlight = nil
+        exchange.timer?.cancel()
+        exchange.completion.resume(with: result)
+    }
+
+    /// Returns the generation the slot was acquired in. A queued waiter is either
+    /// thrown `notConnected` by teardown, or handed the slot together with the
+    /// generation it was handed in. If a teardown lands between that hand-off and
+    /// the waiter resuming, the generations differ and the waiter throws
+    /// `notConnected` too: its slot was already freed.
+    private func acquireSlot() async throws -> UInt64 {
+        guard slotInUse else {
+            slotInUse = true
+            return slotGeneration
+        }
+        let handedIn = try await withCheckedThrowingContinuation { slotWaiters.append($0) }
+        guard handedIn == slotGeneration else { throw MeshCoreSessionError.notConnected }
+        return handedIn
+    }
+
+    /// Hands the slot straight to the next waiter (it stays in use), stamped with
+    /// the current generation. A holder from an older generation releases nothing.
+    private func releaseSlot(_ generation: UInt64) {
+        guard generation == slotGeneration else { return }
+        if slotWaiters.isEmpty {
+            slotInUse = false
+        } else {
+            slotWaiters.removeFirst().resume(returning: slotGeneration)
+        }
+    }
+
+    /// Link teardown: fail the in-flight exchange now (FCB may never resume its
+    /// write, and its reply may never come), free the slot, fail every waiter.
+    private func resetSlot() {
+        finishExchange(.failure(MeshCoreSessionError.notConnected))
+        slotGeneration &+= 1
+        slotInUse = false
+        let waiters = slotWaiters
+        slotWaiters = []
+        for waiter in waiters { waiter.resume(throwing: MeshCoreSessionError.notConnected) }
+    }
+
+    // MARK: - Notifications
+
+    private func startNotificationLoop(_ notifications: AsyncThrowingStream<Data, any Error>) {
+        stopNotificationLoop()
+        let link = notificationLink
+        notificationTask = Task { [weak self] in
+            do {
+                for try await data in notifications {
+                    await self?.deliver(data, link: link)
+                }
+            } catch {
+                await self?.logNotificationsEnded(error)
+            }
+        }
+    }
+
+    private func stopNotificationLoop() {
+        notificationTask?.cancel()
+        notificationTask = nil
+        notificationLink &+= 1
+    }
+
+    private func deliver(_ data: Data, link: UInt64) {
+        guard link == notificationLink else { return }
+        handleNotification(data)
+    }
+
+    private func logNotificationsEnded(_ error: any Error) {
+        logger.error("TX notification stream ended: \(String(describing: error), privacy: .public)")
+    }
+
+    /// Every decoded frame goes out as `.frame` first. Pushes (`>= 0x80`) never
+    /// answer a command; everything else is offered to the in-flight exchange.
+    private func handleNotification(_ data: Data) {
+        guard let code = data.first else { return }
+        let frame: MeshCoreFrame
+        do {
+            frame = try MeshCoreFrame.decode(data)
+        } catch {
+            logger.error("dropping undecodable frame, code \(code, privacy: .public), \(data.count) bytes")
+            return
+        }
+        emit(.frame(frame))
+        guard code < 0x80 else { return }
+        offerReply(frame, code: code)
+    }
+
+    // MARK: - Reconnect
+
+    private func scheduleReconnect(radio: UUID, epoch myEpoch: UInt64) {
+        setState(.reconnecting(attempt: 1))
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            await self?.reconnectLoop(radio: radio, epoch: myEpoch)
+        }
+    }
+
+    /// Capped exponential backoff (1 s, 2 s, 4 s, 8 s, 16 s, then 30 s forever)
+    /// on the injected clock, until an attempt connects, a terminal cause appears,
+    /// or connect/disconnect bumps the epoch. Never scans: attempts retrieve.
+    private func reconnectLoop(radio: UUID, epoch myEpoch: UInt64) async {
+        var delay: Duration = .seconds(1)
+        var attempt = 1
+        while myEpoch == epoch {
+            do {
+                try await clock.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard myEpoch == epoch else { return }
+            switch await runAttempt(radio: radio, epoch: myEpoch) {
+            case .connected, .superseded:
+                return
+            case .terminal(let reason):
+                logger.error("reconnect attempt \(attempt) failed for good: \(reason, privacy: .public)")
+                radioID = nil
+                setState(.disconnected(reason: reason))
+                return
+            case .retryable(let reason):
+                logger.error("reconnect attempt \(attempt) failed: \(reason, privacy: .public)")
+                delay = min(delay * 2, Self.maxBackoff)
+                attempt += 1
+                setState(.reconnecting(attempt: attempt))
+            }
+        }
+    }
+
+    /// No completed handshake within `handshakeTimeout` on the injected clock: the
+    /// session fails the attempt itself (retryably), abandoning the in-flight
+    /// exchange; `runAttempt`'s failure path then drops the BLE link and the
+    /// caller enters backoff. Cancelled by `attemptConnect`'s defer when the
+    /// handshake ends.
+    private func startHandshakeTimeout(epoch myEpoch: UInt64, attempt: UInt64) -> Task<Void, Never> {
+        let clock = self.clock
+        return Task { [weak self] in
+            do {
+                try await clock.sleep(for: Self.handshakeTimeout)
+            } catch {
+                return
+            }
+            await self?.handshakeTimedOut(epoch: myEpoch, attempt: attempt)
+        }
+    }
+
+    private func handshakeTimedOut(epoch myEpoch: UInt64, attempt: UInt64) {
+        guard myEpoch == epoch, connectionState == .configuring else { return }
+        logger.error("handshake timed out")
+        abortAttempt(attempt, HandshakeTimedOut())
+    }
+}
