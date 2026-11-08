@@ -19,6 +19,9 @@ public actor MeshCoreSession {
     /// in the queue as legacy `0x07`/`0x08` frames (:443-449, :561-567). Waiting
     /// for a known code would stall on each. `0x0A` alone ends the drain.
     static let syncStepEnd = Set<UInt8>(0x00..<0x80)
+    /// Silence bound for one steady-state sync step (the handshake's steps are
+    /// bounded by `handshakeTimeout` instead).
+    static let syncStepTimeout: Duration = .seconds(5)
 
     /// Held strongly: FCB's notification streams do not keep the client alive.
     private let central: BluetoothCentralClient
@@ -66,6 +69,14 @@ public actor MeshCoreSession {
     /// A late FCB result carries an old `seq` and is ignored.
     private var exchangeSeq: UInt64 = 0
     private var inFlight: InFlightExchange?
+
+    /// Drain lock, held by the handshake and by each steady-state drain. A `0x83`
+    /// that arrives while it is held sets `drainRequested` instead of starting a
+    /// second drain; the holder syncs again before releasing. `drainGeneration`
+    /// is bumped on every claim, so a stale holder releases nothing.
+    private var isDraining = false
+    private var drainRequested = false
+    private var drainGeneration: UInt64 = 0
 
     private struct InFlightExchange {
         let seq: UInt64
@@ -293,16 +304,33 @@ public actor MeshCoreSession {
         logger.notice("attempt \(attempt): subscribing to TX")
         try await central.setNotify(true, radio, MeshCoreGATT.txUUID)
         try check(myEpoch, attempt: attempt)
+        // The handshake holds the drain lock from before the first notification,
+        // so a `0x83` during it is remembered, not drained concurrently.
+        isDraining = true
+        drainRequested = false
+        drainGeneration &+= 1
+        let claimed = drainGeneration
         startNotificationLoop(notifications)
 
         setState(.configuring)
         let timeout = startHandshakeTimeout(epoch: myEpoch, attempt: attempt)
         defer { timeout.cancel() }
-        let info = try await handshake(epoch: myEpoch, attempt: attempt)
-        try check(myEpoch, attempt: attempt)
+        let info: MeshCoreRadioInfo
+        do {
+            info = try await handshake(epoch: myEpoch, attempt: attempt)
+            try check(myEpoch, attempt: attempt)
+        } catch {
+            if drainGeneration == claimed { isDraining = false }
+            throw error
+        }
+        isDraining = false
         logger.notice("attempt \(attempt): configured")
         setState(.connected)
         emit(.configured(info))
+        // A `0x83` during the handshake may name a message queued after the
+        // handshake's last sync: drain once more. Only then, so the handshake's
+        // write sequence stays fixed.
+        if drainRequested { requestDrain() }
     }
 
     /// `APP_START` → `DEVICE_QUERY` → set time (any reply) → sync until `0x0A`.
@@ -422,12 +450,14 @@ public actor MeshCoreSession {
     }
 
     /// A non-push reply. Collected if asked for; ends the exchange's reply side if
-    /// its code is in `until`. Anything unasked for is dropped.
-    private func offerReply(_ frame: MeshCoreFrame, code: UInt8) {
+    /// its code is in `until`. Anything unasked for is dropped. `frame` nil: the
+    /// reply did not decode. It still ends the reply side (nothing is collected),
+    /// so a truncated reply costs one answer, not a timeout.
+    private func offerReply(_ frame: MeshCoreFrame?, code: UInt8) {
         guard var exchange = inFlight, !exchange.replyEnded else { return }
         let ends = exchange.until.contains(code)
         guard ends || exchange.collecting.contains(code) else { return }
-        exchange.frames.append(frame)
+        if let frame { exchange.frames.append(frame) }
         if ends { exchange.replyEnded = true }
         inFlight = exchange
         if ends {
@@ -533,8 +563,9 @@ public actor MeshCoreSession {
         logger.error("TX notification stream ended: \(String(describing: error), privacy: .public)")
     }
 
-    /// Every decoded frame goes out as `.frame` first. Pushes (`>= 0x80`) never
-    /// answer a command; everything else is offered to the in-flight exchange.
+    /// Every decoded frame goes out as `.frame` first, then any typed event derived
+    /// from it. Pushes (`>= 0x80`) never answer a command; everything else is
+    /// offered to the in-flight exchange, even when it does not decode.
     private func handleNotification(_ data: Data) {
         guard let code = data.first else { return }
         let frame: MeshCoreFrame
@@ -542,11 +573,65 @@ public actor MeshCoreSession {
             frame = try MeshCoreFrame.decode(data)
         } catch {
             logger.error("dropping undecodable frame, code \(code, privacy: .public), \(data.count) bytes")
+            if code < 0x80 { offerReply(nil, code: code) }
             return
         }
         emit(.frame(frame))
-        guard code < 0x80 else { return }
+        switch frame {
+        case .channelDataRecv(let channelIndex, let dataType, let payload):
+            emit(.channelData(channelIndex: channelIndex, dataType: dataType, payload: payload))
+        case .rawData(let payload):
+            emit(.rawData(payload: payload))
+        default:
+            break
+        }
+        guard code < 0x80 else {
+            if case .msgWaiting = frame { requestDrain() }
+            return
+        }
         offerReply(frame, code: code)
+    }
+
+    // MARK: - Sync drain
+
+    /// A `0x83` (or a handshake that saw one): drain now, or, if the lock is held,
+    /// make its holder sync again before releasing it. Never dropped: the holder
+    /// may already have read past the message this push announces.
+    private func requestDrain() {
+        guard !isDraining else {
+            drainRequested = true
+            return
+        }
+        isDraining = true
+        drainRequested = false
+        drainGeneration &+= 1
+        let claimed = drainGeneration
+        let myEpoch = epoch
+        Task { await self.drainSteady(epoch: myEpoch, claimed: claimed) }
+    }
+
+    /// Syncs until `0x0A` (again if a `0x83` arrived meanwhile). Each step is its
+    /// own exchange, so the slot is released between steps and a long queue cannot
+    /// starve a send. Any non-push reply answers a step. Stops on a failed or
+    /// timed-out step (leaving `drainRequested` as it is), on an epoch change, or
+    /// when a newer claim took the lock.
+    private func drainSteady(epoch myEpoch: UInt64, claimed: UInt64) async {
+        defer { if drainGeneration == claimed { isDraining = false } }
+        while myEpoch == epoch, drainGeneration == claimed {
+            let reply: [MeshCoreFrame]
+            do {
+                reply = try await exchange(MeshCoreCommand.syncNextMessage(), collecting: [],
+                                           until: Self.syncStepEnd, timeout: Self.syncStepTimeout)
+            } catch {
+                logger.error("sync step failed during drain: \(String(describing: error), privacy: .public)")
+                return
+            }
+            guard myEpoch == epoch, drainGeneration == claimed else { return }
+            if case .noMoreMsgs? = reply.last {
+                guard drainRequested else { return }
+                drainRequested = false
+            }
+        }
     }
 
     // MARK: - Reconnect
