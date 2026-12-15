@@ -10,7 +10,7 @@ let package = Package(
         .library(name: "MeshCoreMock", targets: ["MeshCoreMock"]),
     ],
     dependencies: [
-        .package(path: "../FCB"),
+        .package(url: "https://github.com/schrockblock/fcb.git", branch: "main"),
         .package(url: "https://github.com/NordicSemiconductor/IOS-CoreBluetooth-Mock.git", from: "1.0.0"),
         // Test-only (ImmediateClock, TestClock, LockIsolated). Already in the graph via FCB.
         .package(url: "https://github.com/pointfreeco/swift-composable-architecture", from: "1.0.0"),
